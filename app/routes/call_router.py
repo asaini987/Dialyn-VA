@@ -1,0 +1,103 @@
+"""
+Call Router
+
+Handles both outbound call initiation and incoming Twilio media streams.
+"""
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from app.services.call_orchestrator import CallOrchestrator
+from app.models.stt import DeepgramConfig
+from app.models.tts import ElevenLabsConfig
+from app.models.calling import CallRequest
+
+
+def create_call_router(
+    twilio_service,
+    deepgram_config: DeepgramConfig,
+    elevenlabs_config: ElevenLabsConfig
+):
+    router = APIRouter()
+
+    @router.post("/make-call")
+    async def make_call(request: CallRequest):
+        """Initiate an outbound call via Twilio"""
+        twilio_service.start_outbound_call(request.to_number)
+    
+    @router.websocket("/media-stream")
+    async def handle_media_stream(websocket: WebSocket):
+        """
+        Handle incoming Twilio Media Stream with call limiting.
+        
+        Flow:
+        1. Check if at capacity → reject if full
+        2. Acquire semaphore → limit concurrent calls
+        3. Handle call with orchestrator
+        4. Release semaphore on completion
+        """
+        await websocket.accept()
+        
+        # Check capacity BEFORE processing
+        if websocket.app.state.active_calls >= websocket.app.state.max_concurrent_calls:
+            print(f"REJECTED: Server at capacity ({websocket.app.state.active_calls}/{websocket.app.state.max_concurrent_calls})")
+            
+            # Send error message to Twilio
+            await websocket.send_json({
+                "event": "error",
+                "message": "All agents are busy. Please try again in a few moments."
+            })
+            
+            await websocket.close()
+            return
+        
+        # Acquire semaphore - limits total concurrent calls
+        async with websocket.app.state.call_semaphore:
+            websocket.app.state.active_calls += 1
+            print(f"CALL STARTED: {websocket.app.state.active_calls}/{websocket.app.state.max_concurrent_calls} active")
+            
+            try:
+                await _handle_call(websocket, deepgram_config, elevenlabs_config)
+            finally:
+                websocket.app.state.active_calls -= 1
+                print(f"CALL ENDED: {websocket.app.state.active_calls}/{websocket.app.state.max_concurrent_calls} active")
+    
+    return router
+
+
+async def _handle_call(
+    websocket: WebSocket,
+    deepgram_config: DeepgramConfig,
+    elevenlabs_config: ElevenLabsConfig
+):
+    """
+    Handle the actual call logic using CallOrchestrator.
+    
+    Creates orchestrator and runs it. The orchestrator's TwilioAudioReceiver
+    will handle extracting the stream_sid from Twilio's 'start' event.
+    """
+    orchestrator: CallOrchestrator | None = None
+    
+    try:
+        # Create orchestrator for this call
+        orchestrator = CallOrchestrator(
+            websocket=websocket,
+            deepgram_config=deepgram_config,
+            eleven_labs_config=elevenlabs_config
+        )
+        
+        # Run the orchestrator (handles entire call lifecycle)
+        # Receiver will extract stream_sid from 'start' event
+        await orchestrator.run()
+    
+    except WebSocketDisconnect:
+        stream_sid = orchestrator.twilio_receiver.stream_sid if orchestrator else "unknown"
+        print(f"[{stream_sid}] WebSocket disconnected")
+    
+    except Exception as e:
+        stream_sid = orchestrator.twilio_receiver.stream_sid if orchestrator else "unknown"
+        print(f"[{stream_sid}] Error in call handler: {e}")
+        raise
+    
+    finally:
+        stream_sid = orchestrator.twilio_receiver.stream_sid if orchestrator else "unknown"
+        print(f"[{stream_sid}] Call handler cleanup complete")

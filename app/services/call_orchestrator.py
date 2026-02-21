@@ -1,0 +1,178 @@
+"""
+Call Orchestrator
+
+Orchestrates the ENTIRE call pipeline:
+1. Twilio → Deepgram (listening to user)
+2. Deepgram → LLM → ElevenLabs → Twilio (AI responding)
+
+Uses STREAMS throughout for consistency with LLM and ElevenLabs.
+"""
+
+import asyncio
+from fastapi import WebSocket
+from typing import Optional
+
+from app.services.deepgram_streamer import DeepgramStreamer
+from app.services.twilio_audio_receiver import TwilioAudioReceiver
+from app.services.twilio_audio_sender import TwilioAudioSender
+from app.services.eleven_labs_streamer import ElevenLabsStreamer
+# TODO: import LLM service
+from app.models.stt import DeepgramConfig
+from app.models.tts import ElevenLabsConfig
+
+
+class CallOrchestrator:
+    """
+    Orchestrates an entire phone call:
+    - Receives audio from Twilio
+    - Sends to Deepgram for transcription
+    - Gets LLM response
+    - Converts to speech with ElevenLabs
+    - Sends audio back to Twilio
+    """
+    
+    def __init__(
+        self,
+        websocket: WebSocket,
+        deepgram_config: DeepgramConfig,
+        eleven_labs_config: ElevenLabsConfig
+    ):
+        # Create Twilio components
+        self.twilio_receiver = TwilioAudioReceiver(websocket)
+        self.twilio_sender = TwilioAudioSender(websocket)
+        
+        # Create Deepgram streamer
+        self.deepgram_streamer = DeepgramStreamer(deepgram_config, self.handle_transcript)
+        
+        # TODO: Partner creates LLM streamer here
+        # self.llm_streamer = LLMStreamer(config)
+        
+        # Create ElevenLabs streamer
+        self.eleven_labs_streamer = ElevenLabsStreamer(eleven_labs_config)
+
+        self._response_lock = asyncio.Lock()
+        self._current_response_task: Optional[asyncio.Task] = None
+            
+    async def run(self):
+        """Main orchestration loop - handles the entire call."""
+        # Stream audio from Twilio → Deepgram for entire call duration
+        # (receiver will extract stream_sid from 'start' event)
+        call_task = asyncio.create_task(
+            self.deepgram_streamer.stream_audio(self.twilio_receiver.audio_stream())
+        )
+        
+        # Wait for call to end
+        try:
+            await call_task
+            
+            # After receiver processes 'start' event, set stream_sid in sender
+            if self.twilio_receiver.stream_sid:
+                self.twilio_sender.set_stream_sid(self.twilio_receiver.stream_sid)
+        except Exception as e:
+            stream_sid = self.twilio_receiver.stream_sid or "unknown"
+            print(f"[{stream_sid}] Error in orchestrator: {e}")
+            raise
+        finally:
+            await self._cleanup(call_task)
+    
+    async def handle_transcript(self, transcript: str):
+        """
+        Called by Deepgram when user finishes speaking.
+        Handles interruptions and orchestrates: Deepgram → LLM → ElevenLabs → Twilio
+        """
+        if not transcript.strip():
+            return
+        
+        stream_sid = self.twilio_receiver.stream_sid or "unknown"
+        
+        # Check if AI is currently responding (user interrupted)
+        if self._response_lock.locked():
+            print(f"[{stream_sid}] User interrupted! New input: {transcript}")
+            
+            # Cancel the ongoing response task
+            if self._current_response_task and not self._current_response_task.done():
+                print(f"[{stream_sid}] Cancelling current response task...")
+                self._current_response_task.cancel()
+                try:
+                    await self._current_response_task
+                except asyncio.CancelledError:
+                    print(f"[{stream_sid}] Current response cancelled successfully")
+            
+            # Clear Twilio's audio queue (stops playback immediately)
+            try:
+                await self.twilio_sender.clear_audio()
+                print(f"[{stream_sid}] Cleared Twilio audio queue")
+            except Exception as e:
+                print(f"[{stream_sid}] Error clearing audio: {e}")
+        
+        # Start new response (or first response if not interrupted)
+        async with self._response_lock:
+            print(f"[{stream_sid}] User: {transcript}")
+            
+            # Ensure sender has stream_sid
+            if self.twilio_receiver.stream_sid and not self.twilio_sender.stream_sid:
+                self.twilio_sender.set_stream_sid(self.twilio_receiver.stream_sid)
+            
+            try:
+                # Store current task so it can be cancelled if interrupted
+                self._current_response_task = asyncio.current_task()
+                
+                # TODO: Partner gets LLM token stream here
+                # llm_token_stream = self.llm.stream_tokens(transcript)
+                
+                # Stream: LLM tokens → ElevenLabs → Twilio
+                # async for audio_chunk_b64 in self.eleven_labs_streamer.stream_from_llm_tokens(llm_token_stream):
+                #     audio_bytes = base64.b64decode(audio_chunk_b64)
+                #     await self.twilio_sender.send_audio(audio_bytes)
+
+                # TEMPORARY TEST - hardcoded text response
+                test_response = f"You said: {transcript}"
+                print(f"[{stream_sid}] Generating test response: {test_response}")
+                
+                # Create a simple async generator that yields the test text
+                async def mock_llm_tokens():
+                    # Simulate streaming tokens
+                    words = test_response.split()
+                    for word in words:
+                        yield word + " "
+                        await asyncio.sleep(0.1)  # Simulate streaming delay
+                
+                # Stream through ElevenLabs → Twilio
+                import base64
+                async for audio_chunk_b64 in self.eleven_labs_streamer.stream_from_llm_tokens(mock_llm_tokens()):
+                    audio_bytes = base64.b64decode(audio_chunk_b64)
+                    await self.twilio_sender.send_audio(audio_bytes)
+            
+                
+                print(f"[{stream_sid}] AI: Response sent to user")
+            
+            except asyncio.CancelledError:
+                print(f"[{stream_sid}] Response cancelled (user interrupted)")
+                raise  # Re-raise so cleanup happens properly
+            except Exception as e:
+                print(f"[{stream_sid}] Error generating response: {e}")
+            finally:
+                self._current_response_task = None
+    
+    async def _cleanup(self, call_task: asyncio.Task[None]):
+        """Clean up resources when call ends."""
+        stream_sid = self.twilio_receiver.stream_sid or "unknown"
+        print(f"[{stream_sid}] Cleaning up orchestrator...")
+        
+        if call_task and not call_task.done():
+            print(f"[{stream_sid}] Cancelling call task...")
+            call_task.cancel()
+            try:
+                await call_task
+            except asyncio.CancelledError:
+                pass
+        
+        # Close all streamers
+        await self.deepgram_streamer.close()
+        await self.eleven_labs_streamer.close()
+        
+        # Close Twilio components
+        self.twilio_receiver.close()
+        self.twilio_sender.close()
+        
+        print(f"[{stream_sid}] Cleanup complete")
