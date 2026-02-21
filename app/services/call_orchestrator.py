@@ -82,32 +82,32 @@ class CallOrchestrator:
     async def handle_transcript(self, transcript: str):
         """
         Called by Deepgram when user finishes speaking.
-        Handles interruptions and orchestrates: Deepgram → LLM → ElevenLabs → Twilio
+        Orchestrates: Deepgram → LLM → ElevenLabs → Twilio
         """
         if not transcript.strip():
             return
         
         stream_sid = self.twilio_receiver.stream_sid or "unknown"
         
-        # Check if AI is currently responding (user interrupted)
-        if self._response_lock.locked():
-            print(f"[{stream_sid}] User interrupted! New input: {transcript}")
+        # # Check if AI is currently responding (user interrupted)
+        # if self._response_lock.locked():
+        #     print(f"[{stream_sid}] User interrupted! New input: {transcript}")
             
-            # Cancel the ongoing response task
-            if self._current_response_task and not self._current_response_task.done():
-                print(f"[{stream_sid}] Cancelling current response task...")
-                self._current_response_task.cancel()
-                try:
-                    await self._current_response_task
-                except asyncio.CancelledError:
-                    print(f"[{stream_sid}] Current response cancelled successfully")
+        #     # Cancel the ongoing response task
+        #     if self._current_response_task and not self._current_response_task.done():
+        #         print(f"[{stream_sid}] Cancelling current response task...")
+        #         self._current_response_task.cancel()
+        #         try:
+        #             await self._current_response_task
+        #         except asyncio.CancelledError:
+        #             print(f"[{stream_sid}] Current response cancelled successfully")
             
-            # Clear Twilio's audio queue (stops playback immediately)
-            try:
-                await self.twilio_sender.clear_audio()
-                print(f"[{stream_sid}] Cleared Twilio audio queue")
-            except Exception as e:
-                print(f"[{stream_sid}] Error clearing audio: {e}")
+        #     # Clear Twilio's audio queue (stops playback immediately)
+        #     try:
+        #         await self.twilio_sender.clear_audio()
+        #         print(f"[{stream_sid}] Cleared Twilio audio queue")
+        #     except Exception as e:
+        #         print(f"[{stream_sid}] Error clearing audio: {e}")
         
         # Start new response (or first response if not interrupted)
         async with self._response_lock:
