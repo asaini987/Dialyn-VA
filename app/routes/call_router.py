@@ -4,7 +4,7 @@ Call Router
 Handles both outbound call initiation and incoming Twilio media streams.
 """
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Request, Response
 
 from app.services.call_orchestrator import CallOrchestrator
 from app.models.stt import DeepgramConfig
@@ -23,6 +23,21 @@ def create_call_router(
     async def make_call(request: CallRequest):
         """Initiate an outbound call via Twilio"""
         twilio_service.start_outbound_call(request.to_number)
+
+    @router.post("/incoming-call")
+    async def handle_incoming_call(request: Request):
+        """
+        Webhook that Twilio will hit when a call comes in.
+        Returns TwiML telling Twilio to connect the call to our WebSocket.
+        """
+        twiml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
+            <Response>
+                <Connect>
+                    <Stream url="{twilio_service._call_audio_stt_ws_url}" />
+                </Connect>
+            </Response>
+        """
+        return Response(content=twiml_response, media_type="application/xml")
     
     @router.websocket("/media-stream")
     async def handle_media_stream(websocket: WebSocket):
