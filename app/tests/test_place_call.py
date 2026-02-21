@@ -2,6 +2,7 @@ import subprocess
 import time
 import atexit
 import requests
+import sys
 
 def start_server():
     proc = subprocess.Popen(
@@ -21,7 +22,7 @@ def start_server():
     raise RuntimeError("Server failed to start")
 
 
-def test_place_call():
+def test_place_call(to_number: str):
     print("Starting server")
     server = start_server()
     print("Server Ready")
@@ -31,7 +32,7 @@ def test_place_call():
     try:
         response = requests.post(
             "http://localhost:8000/api/calling/make-call",
-            json={"to_number": "+17743568710"},
+            json={"to_number": to_number},
             timeout=10
         )
         response.raise_for_status()  # Raises for 4xx/5xx
@@ -47,3 +48,17 @@ def test_place_call():
         print(f"Request failed: {e}")
 
     print("Call completed")
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("USAGE: python -m app.tests.test_place_call [to_number]")
+        sys.exit(1)
+    
+    to_number = sys.argv[1]
+
+    try:
+        test_place_call(to_number)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+        
