@@ -9,6 +9,7 @@ Uses STREAMS throughout for consistency with LLM and ElevenLabs.
 """
 
 import asyncio
+import base64
 from fastapi import WebSocket
 from typing import Optional
 
@@ -16,9 +17,11 @@ from app.services.deepgram_streamer import DeepgramStreamer
 from app.services.twilio_audio_receiver import TwilioAudioReceiver
 from app.services.twilio_audio_sender import TwilioAudioSender
 from app.services.eleven_labs_streamer import ElevenLabsStreamer
-# TODO: import LLM service
+from app.services.llm import stream_llm_response_messages
 from app.models.stt import DeepgramConfig
 from app.models.tts import ElevenLabsConfig
+
+DEFAULT_SYSTEM_MESSAGE = "You are a helpful assistant."
 
 
 class CallOrchestrator:
@@ -30,28 +33,29 @@ class CallOrchestrator:
     - Converts to speech with ElevenLabs
     - Sends audio back to Twilio
     """
-    
+
     def __init__(
         self,
         websocket: WebSocket,
         deepgram_config: DeepgramConfig,
-        eleven_labs_config: ElevenLabsConfig
+        eleven_labs_config: ElevenLabsConfig,
+        context: Optional[str] = None,
     ):
         # Create Twilio components
         self.twilio_receiver = TwilioAudioReceiver(websocket)
         self.twilio_sender = TwilioAudioSender(websocket)
-        
+
         # Create Deepgram streamer
         self.deepgram_streamer = DeepgramStreamer(deepgram_config, self.handle_transcript)
-        
-        # TODO: Partner creates LLM streamer here
-        # self.llm_streamer = LLMStreamer(config)
-        
+
         # Create ElevenLabs streamer
         self.eleven_labs_streamer = ElevenLabsStreamer(eleven_labs_config)
 
         self._response_lock = asyncio.Lock()
         self._current_response_task: Optional[asyncio.Task] = None
+        # In-memory conversation history for this call (user/assistant turns only)
+        self._conversation: list[dict] = []
+        self._system_message = context.strip() if context and context.strip() else DEFAULT_SYSTEM_MESSAGE
             
     async def run(self):
         """Main orchestration loop - handles the entire call."""
@@ -108,44 +112,44 @@ class CallOrchestrator:
         # Start new response (or first response if not interrupted)
         async with self._response_lock:
             print(f"[{stream_sid}] User: {transcript}")
-            
+
+            # Append user message to conversation history
+            self._conversation.append({"role": "user", "content": transcript})
+
             # Ensure sender has stream_sid
             if self.twilio_receiver.stream_sid and not self.twilio_sender.stream_sid:
                 self.twilio_sender.set_stream_sid(self.twilio_receiver.stream_sid)
-            
+
             try:
                 # Store current task so it can be cancelled if interrupted
                 self._current_response_task = asyncio.current_task()
-                
-                # TODO: Partner gets LLM token stream here
-                # llm_token_stream = self.llm.stream_tokens(transcript)
-                
-                # Stream: LLM tokens → ElevenLabs → Twilio
-                # async for audio_chunk_b64 in self.eleven_labs_streamer.stream_from_llm_tokens(llm_token_stream):
-                #     audio_bytes = base64.b64decode(audio_chunk_b64)
-                #     await self.twilio_sender.send_audio(audio_bytes)
 
-                # TEMPORARY TEST - hardcoded text response
-                test_response = f"You said: {transcript}"
-                print(f"[{stream_sid}] Generating test response: {test_response}")
-                
-                # Create a simple async generator that yields the test text
-                async def mock_llm_tokens():
-                    # Simulate streaming tokens
-                    words = test_response.split()
-                    for word in words:
-                        yield word + " "
-                        await asyncio.sleep(0.1)  # Simulate streaming delay
-                
-                # Stream through ElevenLabs → Twilio
-                import base64
-                async for audio_chunk_b64 in self.eleven_labs_streamer.stream_from_llm_tokens(mock_llm_tokens()):
+                # Build full message list for LLM (system + conversation history)
+                messages = [
+                    {"role": "system", "content": self._system_message},
+                    *[{"role": m["role"], "content": m["content"]} for m in self._conversation],
+                ]
+
+                # Accumulate assistant reply so we can append it to history after streaming
+                accumulated_tokens: list[str] = []
+
+                async def llm_tokens_with_accumulator():
+                    async for token in stream_llm_response_messages(messages):
+                        accumulated_tokens.append(token)
+                        yield token
+
+                # Stream: LLM tokens → ElevenLabs → Twilio
+                async for audio_chunk_b64 in self.eleven_labs_streamer.stream_from_llm_tokens(llm_tokens_with_accumulator()):
                     audio_bytes = base64.b64decode(audio_chunk_b64)
                     await self.twilio_sender.send_audio(audio_bytes)
-            
-                
+
+                # Append assistant reply to conversation history
+                assistant_content = "".join(accumulated_tokens).strip()
+                if assistant_content:
+                    self._conversation.append({"role": "assistant", "content": assistant_content})
+
                 print(f"[{stream_sid}] AI: Response sent to user")
-            
+
             except asyncio.CancelledError:
                 print(f"[{stream_sid}] Response cancelled (user interrupted)")
                 raise  # Re-raise so cleanup happens properly

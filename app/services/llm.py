@@ -58,14 +58,25 @@ client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 async def stream_llm_response(prompt: str):
     """
     Asynchronously yields tokens from GPT-3.5-Turbo using the OpenAI >=1.0.0 API.
+    Single-turn: no conversation history.
+    """
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": prompt},
+    ]
+    async for token in stream_llm_response_messages(messages):
+        yield token
+
+
+async def stream_llm_response_messages(messages: list[dict]):
+    """
+    Asynchronously yields tokens from GPT-3.5-Turbo given a full message list
+    (system + conversation history). Use this for multi-turn conversations.
     """
     try:
         response = await client.chat.completions.create(
             model="gpt-3.5-turbo",
-            messages=[
-                {"role": "system", "content": "You are a helpful assistant."},
-                {"role": "user", "content": prompt}
-            ],
+            messages=messages,
             stream=True,
         )
 
