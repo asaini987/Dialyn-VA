@@ -64,7 +64,8 @@ app.include_router(
     call_router.create_call_router(
         twilio_service=twilio_service,
         deepgram_config=deepgram_config,
-        elevenlabs_config=eleven_labs_config
+        elevenlabs_config=eleven_labs_config,
+        llm_api_key=app_settings.openai_api_key
     ),
     prefix="/api/calling"
 )

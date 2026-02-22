@@ -15,7 +15,8 @@ from app.models.calling import CallRequest
 def create_call_router(
     twilio_service,
     deepgram_config: DeepgramConfig,
-    elevenlabs_config: ElevenLabsConfig
+    elevenlabs_config: ElevenLabsConfig,
+    llm_api_key: str
 ):
     router = APIRouter()
 
@@ -71,7 +72,7 @@ def create_call_router(
             print(f"CALL STARTED: {websocket.app.state.active_calls}/{websocket.app.state.max_concurrent_calls} active")
             
             try:
-                await _handle_call(websocket, deepgram_config, elevenlabs_config)
+                await _handle_call(websocket, deepgram_config, elevenlabs_config, llm_api_key)
             finally:
                 websocket.app.state.active_calls -= 1
                 print(f"CALL ENDED: {websocket.app.state.active_calls}/{websocket.app.state.max_concurrent_calls} active")
@@ -82,7 +83,8 @@ def create_call_router(
 async def _handle_call(
     websocket: WebSocket,
     deepgram_config: DeepgramConfig,
-    elevenlabs_config: ElevenLabsConfig
+    elevenlabs_config: ElevenLabsConfig,
+    llm_api_key: str
 ):
     """
     Handle the actual call logic using CallOrchestrator.
@@ -97,7 +99,8 @@ async def _handle_call(
         orchestrator = CallOrchestrator(
             websocket=websocket,
             deepgram_config=deepgram_config,
-            eleven_labs_config=elevenlabs_config
+            eleven_labs_config=elevenlabs_config,
+            llm_api_key=llm_api_key
         )
         
         # Run the orchestrator (handles entire call lifecycle)

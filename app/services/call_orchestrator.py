@@ -17,7 +17,7 @@ from app.services.deepgram_streamer import DeepgramStreamer
 from app.services.twilio_audio_receiver import TwilioAudioReceiver
 from app.services.twilio_audio_sender import TwilioAudioSender
 from app.services.eleven_labs_streamer import ElevenLabsStreamer
-from app.services.llm import stream_llm_response_messages
+from app.services.llm import LLMManager
 from app.models.stt import DeepgramConfig
 from app.models.tts import ElevenLabsConfig
 
@@ -39,6 +39,7 @@ class CallOrchestrator:
         websocket: WebSocket,
         deepgram_config: DeepgramConfig,
         eleven_labs_config: ElevenLabsConfig,
+        llm_api_key: str,
         context: Optional[str] = None,
     ):
         # Create Twilio components
@@ -50,6 +51,9 @@ class CallOrchestrator:
 
         # Create ElevenLabs streamer
         self.eleven_labs_streamer = ElevenLabsStreamer(eleven_labs_config)
+
+        # Create LLM Manager
+        self.llm_manager = LLMManager(llm_api_key)
 
         self._response_lock = asyncio.Lock()
         self._current_response_task: Optional[asyncio.Task] = None
@@ -134,7 +138,7 @@ class CallOrchestrator:
                 accumulated_tokens: list[str] = []
 
                 async def llm_tokens_with_accumulator():
-                    async for token in stream_llm_response_messages(messages):
+                    async for token in self.llm_manager.stream_llm_response_messages(messages):
                         accumulated_tokens.append(token)
                         yield token
 

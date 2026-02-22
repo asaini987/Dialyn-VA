@@ -107,7 +107,7 @@ class ElevenLabsStreamer:
             # Task cancelled, exit cleanly
             print("Keepalive task cancelled")
         except Exception as e:
-            print(f"Keepalive error: {e}")
+            print(f"Keepalive error: {e}") # error
     
     async def _send_init_message(self):
         """
@@ -239,7 +239,7 @@ class ElevenLabsStreamer:
                     async for chunk_b64 in self._receive_audio_base64():
                         await audio_queue.put(chunk_b64)
                 except Exception as e:
-                    print(f"Error receiving audio: {e}")
+                    print(f"Error receiving audio: {e}") # error
                 finally:
                     await audio_queue.put(None)  # Signal done
             

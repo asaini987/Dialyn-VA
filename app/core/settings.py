@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     eleven_labs_voice_id: str
     eleven_labs_output_format: str
 
+    # LLM
+    openai_api_key: str
+
     # Server
     call_audio_stt_ws_url: str
     max_concurrent_calls: int
