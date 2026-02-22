@@ -66,7 +66,7 @@ class ElevenLabsStreamer:
         - [250, 290] = higher quality, more latency
         """
         return {
-            "chunk_length_schedule": [120, 160, 250, 290]
+            "chunk_length_schedule": [50, 90, 120, 250]
         }
     
     async def _connect(self):
@@ -75,10 +75,15 @@ class ElevenLabsStreamer:
             return
         
         try:
+            import ssl
+            import certifi
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+            
             # Connect to ElevenLabs WebSocket
             self._ws = await websockets.connect(
                 self.ws_url,
                 additional_headers={"xi-api-key": self.config.api_key},
+                ssl=ssl_context
             )
             self._connected = True
             print(f"Connected to ElevenLabs WebSocket")
@@ -188,9 +193,9 @@ class ElevenLabsStreamer:
         print("Starting _receive_loop...")
         try:
             async for message in self._ws:
-                print(f"Received message length: {len(message)}")
+                # print(f"Received message length: {len(message)}")
                 data = json.loads(message)
-                print(f"ElevenLabs data: {data}")
+                # print(f"ElevenLabs data: {data}")
                 # Responses include `contextId`
                 ctx_id = data.get("contextId") or data.get("context_id")
                 
@@ -262,46 +267,55 @@ class ElevenLabsStreamer:
             await self._initialise_context(context_id)
             
             # Buffer for sentence detection
-            text_buffer = ""
             
-            # Process LLM tokens as they arrive
-            async for token in token_stream:
-                text_buffer += token
-                
-                # Send on sentence boundaries (or every ~20 words for long sentences)
-                should_send = (
-                    token.strip().endswith(('.', '!', '?', '\n')) or
-                    len(text_buffer.split()) >= 20
-                )
-                
-                if should_send and text_buffer.strip():
-                    # Send text to ElevenLabs
-                    await self.send_text_multi(context_id, text_buffer.strip(), flush=False)
+            async def push_tokens():
+                try:
                     text_buffer = ""
+                    async for token in token_stream:
+                        print(token, end="", flush=True)
+                        text_buffer += token
+                        
+                        should_send = (
+                            token.strip().endswith(('.', '!', '?', '\n')) or
+                            len(text_buffer.split()) >= 10
+                        )
+                        
+                        if should_send and text_buffer.strip():
+                            await self.send_text_multi(context_id, text_buffer.strip(), flush=False)
+                            text_buffer = ""
                     
-                    # Yield any audio chunks that have arrived
-                    while not self._context_queues[context_id].empty():
-                        chunk = self._context_queues[context_id].get_nowait()
-                        if chunk is None:
-                            break
-                        yield chunk
+                    if text_buffer.strip():
+                        await self.send_text_multi(context_id, text_buffer.strip(), flush=False)
+                    
+                    # Send explicit flush, telling ElevenLabs this is the end of the text stream
+                    await self.send_text_multi(context_id, "", flush=True)
+                    print(f"\\n[ElevenLabs] Finished pushing LLM tokens for {context_id}")
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    print(f"Error in push_tokens: {e}")
+
+            # Start sending tokens in the background
+            push_task = asyncio.create_task(push_tokens())
             
-            # Send any remaining text
-            if text_buffer.strip():
-                await self.send_text_multi(context_id, text_buffer.strip(), flush=False)
-            
-            # Send an explicit flush to ensure all audio is generated before closing
-            await self.send_text_multi(context_id, "", flush=True)
-            
-            # Signal end of text to ElevenLabs for this context
-            await self.close_context(context_id)
-            
-            # Yield all remaining audio chunks
-            while True:
-                chunk = await self._context_queues[context_id].get()
-                if chunk is None:
-                    break
-                yield chunk
+            # Immediately begin yielding audio chunks as they arrive in the queue
+            try:
+                while True:
+                    # 10s timeout to prevent infinite blocking on network failure/dropping
+                    chunk = await asyncio.wait_for(self._context_queues[context_id].get(), timeout=10.0)
+                    if chunk is None:
+                        break
+                    yield chunk
+            except asyncio.TimeoutError:
+                print(f"[ElevenLabs] Timeout waiting for audio for context {context_id}")
+            finally:
+                push_task.cancel()
+                try:
+                    await push_task
+                except asyncio.CancelledError:
+                    pass
+                # Safely terminate context only AFTER audio is consumed
+                await self.close_context(context_id)
             
         except Exception as e:
             print(f"Error in stream_from_llm_tokens: {e}")

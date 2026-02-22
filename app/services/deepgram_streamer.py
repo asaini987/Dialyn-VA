@@ -15,7 +15,6 @@ class DeepgramStreamer:
         self._keepalive_interval = deepgram_config.keepalive_interval
 
         self._last_final_transcript = []
-        self._last_processed_time = 0.0
         self._saw_speech_final = False
         self._keepalive_task = None
 
@@ -26,10 +25,14 @@ class DeepgramStreamer:
 
     async def stream_audio(self, audio_stream: AsyncGenerator[bytes, None]) -> None:
         try:
+            import ssl
+            import certifi
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+            
             async with aiohttp.ClientSession() as session:
                 async with session.ws_connect(self._ws_url, headers={
                     "Authorization": f"Token {self._api_key}"
-                }) as ws:
+                }, ssl=ssl_context) as ws:
                     self._ws = ws
                     print("Connected to Deepgram")
                     # Start keep-alive task
@@ -105,29 +108,29 @@ class DeepgramStreamer:
             print(f"[Final]: {' '.join(self._last_final_transcript)}")
 
         if speech_final:
-            full_transcript = ' '.join(self._last_final_transcript)
-            print(f"[TRIGGER from speech_final] {full_transcript}")
+            full_transcript = ' '.join(self._last_final_transcript).strip()
+            if full_transcript:
+                print(f"[TRIGGER from speech_final] {full_transcript}")
 
-            if self.on_transcript:
-                asyncio.create_task(self.on_transcript(full_transcript))
+                if self.on_transcript:
+                    asyncio.create_task(self.on_transcript(full_transcript))
 
             self._last_final_transcript = []
             self._saw_speech_final = True
-            self._last_processed_time = asyncio.get_event_loop().time()
 
     def _handle_utterance_end(self, response: dict) -> None:
         last_word_end = response.get("last_word_end", 0.0)
         print(f"[UtteranceEnd]: last word ended at {last_word_end:.2f}s")
 
-        if not self._saw_speech_final and last_word_end > self._last_processed_time:
-            full_transcript = ' '.join(self._last_final_transcript)
-            print(f"[TRIGGER from utterance_end] {full_transcript}")
+        if not self._saw_speech_final:
+            full_transcript = ' '.join(self._last_final_transcript).strip()
+            if full_transcript:
+                print(f"[TRIGGER from utterance_end] {full_transcript}")
 
-            if self.on_transcript:
-                asyncio.create_task(self.on_transcript(full_transcript))
+                if self.on_transcript:
+                    asyncio.create_task(self.on_transcript(full_transcript))
 
             self._last_final_transcript = []
-            self._last_processed_time = last_word_end
         
         self._saw_speech_final = False
     
