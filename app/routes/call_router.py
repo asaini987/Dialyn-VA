@@ -10,7 +10,7 @@ from app.services.call_orchestrator import CallOrchestrator
 from app.models.stt import DeepgramConfig
 from app.models.tts import ElevenLabsConfig
 from app.models.calling import CallRequest
-
+from app.services.db import db_get_all_appointments
 
 def create_call_router(
     twilio_service,
@@ -19,6 +19,11 @@ def create_call_router(
     llm_api_key: str
 ):
     router = APIRouter()
+
+    @router.get("/appointments")
+    async def get_appointments():
+        """Fetch all booked appointments from the JSON database for frontend dashboards."""
+        return db_get_all_appointments()
 
     @router.post("/make-call")
     async def make_call(request: CallRequest):

@@ -37,9 +37,10 @@ class LLMManager:
                     "properties": {
                         "patient_name": {"type": "string"},
                         "doctor_name": {"type": "string"},
+                        "date": {"type": "string"},
                         "time": {"type": "string"}
                     },
-                    "required": ["patient_name", "doctor_name", "time"]
+                    "required": ["patient_name", "doctor_name", "date", "time"]
                 }
             }
         }
@@ -61,7 +62,7 @@ class LLMManager:
                 for tc in msg.tool_calls:
                     if tc.function.name == "book_appointment":
                         args = json.loads(tc.function.arguments)
-                        db_book_appointment(args.get("patient_name"), args.get("doctor_name"), args.get("time"))
+                        db_book_appointment(args.get("patient_name"), args.get("doctor_name"), args.get("date"), args.get("time"))
                         print("✅ Post-call booking successful:", args)
         except Exception as e:
             print("❌ Post-call extraction failed:", e)
