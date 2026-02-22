@@ -4,7 +4,7 @@ import os
 DB_FILE = "appointments.json"
 
 def db_init():
-    if not os.path.exists(DB_FILE):
+    if not os.path.exists(DB_FILE) or os.path.getsize(DB_FILE) == 0:
         with open(DB_FILE, "w") as f:
             json.dump([], f)
 

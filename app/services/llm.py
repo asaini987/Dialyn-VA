@@ -37,8 +37,8 @@ class LLMManager:
                     "properties": {
                         "patient_name": {"type": "string"},
                         "doctor_name": {"type": "string"},
-                        "date": {"type": "string"},
-                        "time": {"type": "string"}
+                        "date": {"type": "string", "description": "The date of the appointment in YYYY-MM-DD format, e.g. '2025-02-25'. Assume current year is 2025."},
+                        "time": {"type": "string", "description": "The time of the appointment in 24-hour HH:MM format, e.g. '14:30'"}
                     },
                     "required": ["patient_name", "doctor_name", "date", "time"]
                 }
