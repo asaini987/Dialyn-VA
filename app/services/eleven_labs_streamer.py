@@ -10,6 +10,7 @@ This is the CORRECT implementation for real-time TTS with low latency.
 import asyncio
 import json
 import base64
+import uuid
 from typing import Optional, AsyncGenerator
 import websockets
 from websockets.client import WebSocketClientProtocol
@@ -32,8 +33,8 @@ class ElevenLabsStreamer:
     def __init__(self, config: ElevenLabsConfig):
         self.config = config
         self.ws_url = (
-            f"wss://api.elevenlabs.io/v1/text-to-speech/{config.voice_id}/stream-input"
-            f"?model_id={config.model_id}"
+            f"wss://api.elevenlabs.io/v1/text-to-speech/{config.voice_id}/multi-stream-input"
+            f"?model_id={config.model_id}&output_format={config.output_format}"
         )
         
         # WebSocket connection
@@ -41,6 +42,8 @@ class ElevenLabsStreamer:
         
         # Connection state
         self._connected = False
+        self._context_queues = {}
+        self._receive_task = None
 
         self._keepalive_task = None
         self._keepalive_interval = 5  # Send keepalive every 5 seconds
@@ -63,7 +66,7 @@ class ElevenLabsStreamer:
         - [250, 290] = higher quality, more latency
         """
         return {
-            "chunk_length_schedule": [120, 160, 250, 290]
+            "chunk_length_schedule": [50, 90, 120, 250]
         }
     
     async def _connect(self):
@@ -72,17 +75,22 @@ class ElevenLabsStreamer:
             return
         
         try:
+            import ssl
+            import certifi
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+            
             # Connect to ElevenLabs WebSocket
             self._ws = await websockets.connect(
                 self.ws_url,
                 additional_headers={"xi-api-key": self.config.api_key},
+                ssl=ssl_context
             )
             self._connected = True
             print(f"Connected to ElevenLabs WebSocket")
             
-            # Send initial configuration message
-            await self._send_init_message()
-
+            # Start the background receive loop
+            self._receive_task = asyncio.create_task(self._receive_loop())
+            
             self._keepalive_task = asyncio.create_task(self._send_keepalive())
             print(f"Started ElevenLabs keepalive")
             
@@ -93,55 +101,61 @@ class ElevenLabsStreamer:
     async def _send_keepalive(self):
         """
         Send keepalive messages to prevent connection timeout.
-        
-        Sends a small text message periodically to keep connection alive.
+        Multi-context does not allow arbitrary text without a context_id,
+        so we rely on websockets library's built in ping interval.
         """
         try:
             while self._connected:
                 await asyncio.sleep(self._keepalive_interval)
-                
-                if self._ws and self._connected:
-                    # Send a space to keep connection alive
-                    await self._ws.send(json.dumps({"text": " "}))
         except asyncio.CancelledError:
             # Task cancelled, exit cleanly
             print("Keepalive task cancelled")
         except Exception as e:
-            print(f"Keepalive error: {e}")
+            print(f"Keepalive error: {e}") # error
     
-    async def _send_init_message(self):
+    async def _initialise_context(self, context_id: str):
         """
-        Send initial configuration message.
-        
-        This MUST be the first message sent after connecting.
+        Send initial configuration message for a new context.
         """
         init_message = {
-            "text": " ",  # Single space to initialize
+            "type": "InitialiseContext",
+            "context_id": context_id,
             "voice_settings": self._get_voice_settings(),
-            "generation_config": self._get_generation_config(),
-            "xi_api_key": self.config.api_key,
+            "generation_config": self._get_generation_config()
         }
         
         await self._ws.send(json.dumps(init_message))
-        print("Sent initialization message to ElevenLabs")
+        print(f"Sent initialization message for context {context_id}")
     
-    async def send_text(self, text: str, flush: bool = False):
+    async def send_text_multi(self, context_id: str, text: str, flush: bool = False):
         """
-        Send text to be converted to speech.
-        
-        Args:
-            text: Text to convert
-            flush: If True, forces immediate generation (ignores buffering)
+        Send text to be converted to speech within a specific context.
         """
         if not self._connected:
             await self._connect()
         
-        message = {"text": text}
+        message = {
+            "type": "SendTextMulti",
+            "context_id": context_id,
+            "text": text
+        }
         
         if flush:
             message["flush"] = True
         
         await self._ws.send(json.dumps(message))
+        
+    async def close_context(self, context_id: str):
+        """Close a specific speech generation context."""
+        if not self._connected:
+            return
+            
+        close_message = {
+            "type": "CloseContext",
+            "context_id": context_id
+        }
+        await self._ws.send(json.dumps(close_message))
+        print(f"Closed context {context_id}")
     
     async def close(self):
         """Close the WebSocket connection"""
@@ -152,11 +166,17 @@ class ElevenLabsStreamer:
             except asyncio.CancelledError:
                 pass
             self._keepalive_task = None
+            
+        if self._receive_task:
+            self._receive_task.cancel()
+            try:
+                await self._receive_task
+            except asyncio.CancelledError:
+                pass
+            self._receive_task = None
         
         if self._ws:
             try:
-                # Send empty string to close gracefully
-                await self._ws.send(json.dumps({"text": ""}))
                 await self._ws.close()
             except Exception as e:
                 print(f"Error closing WebSocket: {e}")
@@ -165,31 +185,39 @@ class ElevenLabsStreamer:
                 self._ws = None
                 print("ElevenLabs WebSocket closed")
     
-    async def _receive_audio_base64(self) -> AsyncGenerator[str, None]:
+    async def _receive_loop(self):
         """
-        Receive audio chunks as base64 strings (no decoding).
-        
-        Use this when output_format is ulaw_8000 - already Twilio-compatible!
-        Skips the decode/encode cycle for efficiency.
+        Background task that continually receives messages from the WebSocket
+        and dispatches them to the appropriate context_queue.
         """
-        if not self._connected:
-            raise Exception("WebSocket not connected")
-        
+        print("Starting _receive_loop...")
         try:
             async for message in self._ws:
+                # print(f"Received message length: {len(message)}")
                 data = json.loads(message)
+                # print(f"ElevenLabs data: {data}")
+                # Responses include `contextId`
+                ctx_id = data.get("contextId") or data.get("context_id")
                 
-                # Audio chunk received - keep as base64!
-                if data.get("audio"):
-                    yield data["audio"]
-                
-                # Final message
-                elif data.get("isFinal"):
-                    print("Received isFinal from ElevenLabs")
-                    break
-                
+                if ctx_id and ctx_id in self._context_queues:
+                    # Audio chunk received - keep as base64!
+                    if data.get("audio") is not None:
+                        await self._context_queues[ctx_id].put(data["audio"])
+                    
+                    # Final message
+                    elif data.get("isFinal"):
+                        await self._context_queues[ctx_id].put(None)
+                elif data.get("error"):
+                    print(f"ElevenLabs Error: {data}")
+                    
         except websockets.exceptions.ConnectionClosed:
             print("WebSocket connection closed")
+            for q in self._context_queues.values():
+                q.put_nowait(None)
+        except Exception as e:
+            print(f"Error in _receive_loop: {e}")
+            for q in self._context_queues.values():
+                q.put_nowait(None)
     
     async def stream_from_llm_tokens(
         self,
@@ -225,76 +253,76 @@ class ElevenLabsStreamer:
                 f"Current format: {self.config.output_format}."
             )
         
+        context_id = uuid.uuid4().hex
+        
         try:
             # Connect
             if not self._connected:
                 await self._connect()
             
             # Queue for audio chunks
-            audio_queue = asyncio.Queue()
+            self._context_queues[context_id] = asyncio.Queue()
             
-            # Task to receive audio in background
-            async def receive_audio_background():
-                try:
-                    async for chunk_b64 in self._receive_audio_base64():
-                        await audio_queue.put(chunk_b64)
-                except Exception as e:
-                    print(f"Error receiving audio: {e}")
-                finally:
-                    await audio_queue.put(None)  # Signal done
-            
-            receive_task = asyncio.create_task(receive_audio_background())
+            # Initialize this turn's context
+            await self._initialise_context(context_id)
             
             # Buffer for sentence detection
-            text_buffer = ""
             
-            # Track if we've sent any text yet
-            has_sent_text = False
-            
-            # Process LLM tokens as they arrive
-            async for token in token_stream:
-                text_buffer += token
-                
-                # Send on sentence boundaries (or every ~20 words for long sentences)
-                should_send = (
-                    token.strip().endswith(('.', '!', '?', '\n')) or
-                    len(text_buffer.split()) >= 20
-                )
-                
-                if should_send and text_buffer.strip():
-                    # Send text to ElevenLabs
-                    await self.send_text(text_buffer.strip(), flush=False)
-                    has_sent_text = True
+            async def push_tokens():
+                try:
                     text_buffer = ""
+                    async for token in token_stream:
+                        print(token, end="", flush=True)
+                        text_buffer += token
+                        
+                        should_send = (
+                            token.strip().endswith(('.', '!', '?', '\n')) or
+                            len(text_buffer.split()) >= 10
+                        )
+                        
+                        if should_send and text_buffer.strip():
+                            await self.send_text_multi(context_id, text_buffer.strip(), flush=False)
+                            text_buffer = ""
                     
-                    # Yield any audio chunks that have arrived
-                    while not audio_queue.empty():
-                        chunk = audio_queue.get_nowait()
-                        if chunk is None:
-                            break
-                        yield chunk
+                    if text_buffer.strip():
+                        await self.send_text_multi(context_id, text_buffer.strip(), flush=False)
+                    
+                    # Send explicit flush, telling ElevenLabs this is the end of the text stream
+                    await self.send_text_multi(context_id, "", flush=True)
+                    print(f"\\n[ElevenLabs] Finished pushing LLM tokens for {context_id}")
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    print(f"Error in push_tokens: {e}")
+
+            # Start sending tokens in the background
+            push_task = asyncio.create_task(push_tokens())
             
-            # Send any remaining text
-            if text_buffer.strip():
-                await self.send_text(text_buffer.strip(), flush=False)
-                has_sent_text = True
+            # Immediately begin yielding audio chunks as they arrive in the queue
+            try:
+                while True:
+                    # 10s timeout to prevent infinite blocking on network failure/dropping
+                    chunk = await asyncio.wait_for(self._context_queues[context_id].get(), timeout=10.0)
+                    if chunk is None:
+                        break
+                    yield chunk
+            except asyncio.TimeoutError:
+                print(f"[ElevenLabs] Timeout waiting for audio for context {context_id}")
+            finally:
+                push_task.cancel()
+                try:
+                    await push_task
+                except asyncio.CancelledError:
+                    pass
+                # Safely terminate context only AFTER audio is consumed
+                await self.close_context(context_id)
             
-            # Signal end of text to ElevenLabs
-            if has_sent_text:
-                await self._ws.send(json.dumps({"text": ""}))
-            
-            # Yield all remaining audio chunks
-            while True:
-                chunk = await audio_queue.get()
-                if chunk is None:
-                    break
-                yield chunk
-            
-            # Wait for receive task to complete
-            await receive_task
         except Exception as e:
             print(f"Error in stream_from_llm_tokens: {e}")
             raise
+        finally:
+            if context_id in self._context_queues:
+                del self._context_queues[context_id]
     
     # Context manager support
     async def __aenter__(self):

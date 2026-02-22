@@ -23,21 +23,21 @@ def start_server():
 
 
 def test_place_call(to_number: str):
-    print("Starting server")
-    server = start_server()
-    print("Server Ready")
+    # print("Starting server")
+    # server = start_server()
+    # print("Server Ready")
 
     print("Placing call...")
 
     try:
         response = requests.post(
-            "http://localhost:8000/api/calling/make-call",
+            "http://localhost:80/api/calling/make-call",
             json={"to_number": to_number},
             timeout=10
         )
         response.raise_for_status()  # Raises for 4xx/5xx
         print("Call initiated successfully")
-        input("Call in progress. Press Enter when done to stop the server...") # to block while call in progress
+        # input("Call in progress. Press Enter when done to stop the server...") # to block while call in progress
     except requests.exceptions.ConnectionError:
         print("Could not connect. Is the server running?")
     except requests.exceptions.Timeout:

@@ -17,11 +17,9 @@ from app.services.deepgram_streamer import DeepgramStreamer
 from app.services.twilio_audio_receiver import TwilioAudioReceiver
 from app.services.twilio_audio_sender import TwilioAudioSender
 from app.services.eleven_labs_streamer import ElevenLabsStreamer
-from app.services.llm import stream_llm_response_messages
+from app.services.llm import LLMManager
 from app.models.stt import DeepgramConfig
 from app.models.tts import ElevenLabsConfig
-
-DEFAULT_SYSTEM_MESSAGE = "You are a helpful assistant."
 
 
 class CallOrchestrator:
@@ -39,6 +37,7 @@ class CallOrchestrator:
         websocket: WebSocket,
         deepgram_config: DeepgramConfig,
         eleven_labs_config: ElevenLabsConfig,
+        llm_api_key: str,
         context: Optional[str] = None,
     ):
         # Create Twilio components
@@ -51,11 +50,16 @@ class CallOrchestrator:
         # Create ElevenLabs streamer
         self.eleven_labs_streamer = ElevenLabsStreamer(eleven_labs_config)
 
+        # Create LLM Manager
+        self.llm_manager = LLMManager(llm_api_key)
+
         self._response_lock = asyncio.Lock()
         self._current_response_task: Optional[asyncio.Task] = None
         # In-memory conversation history for this call (user/assistant turns only)
         self._conversation: list[dict] = []
-        self._system_message = context.strip() if context and context.strip() else DEFAULT_SYSTEM_MESSAGE
+
+        with open("app/utils/prompt.txt", "r") as f:
+            self._system_prompt = f.read()
             
     async def run(self):
         """Main orchestration loop - handles the entire call."""
@@ -126,7 +130,7 @@ class CallOrchestrator:
 
                 # Build full message list for LLM (system + conversation history)
                 messages = [
-                    {"role": "system", "content": self._system_message},
+                    {"role": "system", "content": self._system_prompt},
                     *[{"role": m["role"], "content": m["content"]} for m in self._conversation],
                 ]
 
@@ -134,7 +138,7 @@ class CallOrchestrator:
                 accumulated_tokens: list[str] = []
 
                 async def llm_tokens_with_accumulator():
-                    async for token in stream_llm_response_messages(messages):
+                    async for token in self.llm_manager.stream_llm_response_messages(messages):
                         accumulated_tokens.append(token)
                         yield token
 
@@ -178,5 +182,10 @@ class CallOrchestrator:
         # Close Twilio components
         self.twilio_receiver.close()
         self.twilio_sender.close()
+        
+        # Post-call transcript extraction for bookings
+        if self._conversation:
+            print(f"[{stream_sid}] Extracting post-call booking details...")
+            await asyncio.shield(self.llm_manager.extract_booking(self._conversation))
         
         print(f"[{stream_sid}] Cleanup complete")

@@ -64,7 +64,8 @@ app.include_router(
     call_router.create_call_router(
         twilio_service=twilio_service,
         deepgram_config=deepgram_config,
-        elevenlabs_config=eleven_labs_config
+        elevenlabs_config=eleven_labs_config,
+        llm_api_key=app_settings.openai_api_key
     ),
     prefix="/api/calling"
 )
@@ -87,6 +88,6 @@ async def root():
     return {"message": "Hello World"}
 
 if __name__ == "__main__":
+    # https://working-piglet-similarly.ngrok-free.app/api/calling/incoming-call
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
-    
+    uvicorn.run("app.main:app", host="0.0.0.0", port=80, reload=True)
