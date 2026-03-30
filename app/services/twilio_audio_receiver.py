@@ -23,6 +23,7 @@ class TwilioAudioReceiver:
         """
         self.websocket = websocket
         self.stream_sid: Optional[str] = None
+        self.caller_phone: Optional[str] = None
         self._closed = False
         self.on_mark: Optional[Callable[[str], None]] = None
         self.on_stop: Optional[Callable[[], None]] = None
@@ -44,10 +45,17 @@ class TwilioAudioReceiver:
                 event = data.get("event")
                 
                 if event == "start":
-                    # Extract stream_sid from start event
+                    # Extract stream_sid and caller phone from start event
                     self.stream_sid = data.get("streamSid")
                     call_sid = data.get("callSid", "unknown")
-                    logger.info(f"[{self.stream_sid}] Stream started (Call SID: {call_sid})")
+                    # Extract caller phone from custom parameters (set in TwiML)
+                    start_data = data.get("start", {})
+                    custom_params = start_data.get("customParameters", {})
+                    self.caller_phone = custom_params.get("callerPhone")
+                    logger.info(
+                        f"[{self.stream_sid}] Stream started "
+                        f"(Call SID: {call_sid}, Caller: {self.caller_phone or 'unknown'})"
+                    )
                 
                 elif event == "media":
                     # Audio chunk from Twilio

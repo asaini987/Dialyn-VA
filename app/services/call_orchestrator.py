@@ -30,6 +30,7 @@ class CallOrchestrator:
     - Gets LLM response
     - Converts to speech with ElevenLabs
     - Sends audio back to Twilio
+    - Recalls and stores caller memory across calls
     """
 
     def __init__(
@@ -39,6 +40,7 @@ class CallOrchestrator:
         eleven_labs_config: ElevenLabsConfig,
         llm_api_key: str,
         context: Optional[str] = None,
+        memory_service=None,
     ):
         # Create Twilio components
         self.twilio_receiver = TwilioAudioReceiver(websocket)
@@ -53,6 +55,9 @@ class CallOrchestrator:
         # Create LLM Manager
         self.llm_manager = LLMManager(llm_api_key)
 
+        # Memory service (optional — gracefully disabled if None)
+        self._memory_service = memory_service
+
         self._response_lock = asyncio.Lock()
         self._current_response_task: Optional[asyncio.Task] = None
         # In-memory conversation history for this call (user/assistant turns only)
@@ -60,17 +65,25 @@ class CallOrchestrator:
 
         with open("app/utils/prompt.txt", "r") as f:
             self._system_prompt = f.read()
+
+        # Memory context injected at call start (empty string if no memory)
+        self._memory_context = ""
             
     async def run(self):
         """Main orchestration loop - handles the entire call."""
         # Stream audio from Twilio → Deepgram for entire call duration
-        # (receiver will extract stream_sid from 'start' event)
+        # (receiver will extract stream_sid + caller_phone from 'start' event)
         call_task = asyncio.create_task(
             self.deepgram_streamer.stream_audio(self.twilio_receiver.audio_stream())
         )
         
         # Wait for call to end
         try:
+            # After the stream starts, the receiver processes the 'start' event
+            # which contains both stream_sid and caller_phone.
+            # We give it a moment to process, then recall memory.
+            await self._recall_caller_memory()
+
             await call_task
             
             # After receiver processes 'start' event, set stream_sid in sender
@@ -82,6 +95,35 @@ class CallOrchestrator:
             raise
         finally:
             await self._cleanup(call_task)
+
+    async def _recall_caller_memory(self):
+        """
+        Wait for the caller's phone number from Twilio's start event,
+        then look up their memory and inject context into the system prompt.
+        """
+        if not self._memory_service:
+            return
+
+        # Wait briefly for the Twilio 'start' event to be processed
+        # (it arrives within the first ~100ms of the WebSocket connection)
+        for _ in range(20):  # Up to 2 seconds
+            if self.twilio_receiver.caller_phone:
+                break
+            await asyncio.sleep(0.1)
+
+        phone = self.twilio_receiver.caller_phone
+        if not phone:
+            print("[Memory] No caller phone available — skipping memory recall")
+            return
+
+        try:
+            context = await self._memory_service.recall(phone)
+            self._memory_context = context.to_prompt_block()
+            if self._memory_context:
+                print(f"[Memory] Injected context for {phone} into system prompt")
+        except Exception as e:
+            print(f"[Memory] Recall failed for {phone}: {e}")
+            self._memory_context = ""
     
     async def handle_transcript(self, transcript: str):
         """
@@ -128,9 +170,14 @@ class CallOrchestrator:
                 # Store current task so it can be cancelled if interrupted
                 self._current_response_task = asyncio.current_task()
 
-                # Build full message list for LLM (system + conversation history)
+                # Build full message list for LLM
+                # System prompt + memory context (if any) + conversation history
+                full_system_prompt = self._system_prompt
+                if self._memory_context:
+                    full_system_prompt = f"{self._system_prompt}\n\n{self._memory_context}"
+
                 messages = [
-                    {"role": "system", "content": self._system_prompt},
+                    {"role": "system", "content": full_system_prompt},
                     *[{"role": m["role"], "content": m["content"]} for m in self._conversation],
                 ]
 
@@ -188,4 +235,17 @@ class CallOrchestrator:
             print(f"[{stream_sid}] Extracting post-call booking details...")
             await asyncio.shield(self.llm_manager.extract_booking(self._conversation))
         
+        # Post-call memory storage
+        if self._memory_service and self._conversation:
+            phone = self.twilio_receiver.caller_phone
+            if phone:
+                print(f"[{stream_sid}] Storing call memory for {phone}...")
+                try:
+                    await asyncio.shield(
+                        self._memory_service.remember(phone, self._conversation)
+                    )
+                except Exception as e:
+                    print(f"[{stream_sid}] Memory storage failed: {e}")
+        
         print(f"[{stream_sid}] Cleanup complete")
+

@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     call_audio_stt_ws_url: str
     max_concurrent_calls: int
 
+    # Memory (persistent cross-call caller memory)
+    memory_enabled: bool = True
+    chroma_persist_dir: str = "./chroma_data"
+    embedding_model: str = "text-embedding-3-small"
+
     # Derived properties
     @property
     def deepgram_stt_ws_url(self) -> str:
