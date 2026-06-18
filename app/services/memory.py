@@ -12,6 +12,7 @@ Designed so the backends can be swapped to pgvector/Pinecone + Postgres
 by changing only this file.
 """
 
+import asyncio
 import json
 import os
 import logging
@@ -91,14 +92,16 @@ class MemoryService:
         if not phone_number:
             return CallerContext()
 
-        profile = self._load_profile(phone_number)
+        # Profile + vector lookups touch disk/ChromaDB synchronously, so run
+        # them off the event loop to avoid stalling live call audio.
+        profile = await asyncio.to_thread(self._load_profile, phone_number)
 
         if profile is None:
             logger.info(f"[Memory] New caller: {phone_number}")
             return CallerContext(is_returning_caller=False)
 
         # Retrieve past call summaries from the vector store
-        relevant_memories = self._retrieve_memories(phone_number, top_k=3)
+        relevant_memories = await asyncio.to_thread(self._retrieve_memories, phone_number, 3)
 
         context = CallerContext(
             profile=profile,
@@ -142,11 +145,12 @@ class MemoryService:
             # Embed and store the summary in ChromaDB
             await self._store_memory(phone_number, summary, conversation_history)
 
-            # Update the structured profile
-            self._update_profile(
-                phone_number=phone_number,
-                caller_name=caller_name,
-                call_summary=summary,
+            # Update the structured profile (file I/O off the event loop)
+            await asyncio.to_thread(
+                self._update_profile,
+                phone_number,
+                caller_name,
+                summary,
             )
 
             logger.info(f"[Memory] Stored memory for {phone_number}: {summary[:80]}...")
@@ -259,7 +263,8 @@ class MemoryService:
         timestamp = datetime.now(timezone.utc).isoformat()
         doc_id = f"{phone_number}_{timestamp}"
 
-        self._collection.add(
+        await asyncio.to_thread(
+            self._collection.add,
             ids=[doc_id],
             embeddings=[embedding],
             documents=[summary],

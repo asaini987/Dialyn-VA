@@ -69,6 +69,14 @@ class ElevenLabsStreamer:
             "chunk_length_schedule": [50, 90, 120, 250]
         }
     
+    async def connect(self):
+        """
+        Public pre-warm hook. Open the WebSocket ahead of the first response so
+        the TLS + WS handshake (often 200-500ms) isn't paid on the caller's
+        first turn. Safe to call repeatedly.
+        """
+        await self._connect()
+
     async def _connect(self):
         """Establish WebSocket connection"""
         if self._connected:
@@ -271,18 +279,29 @@ class ElevenLabsStreamer:
             async def push_tokens():
                 try:
                     text_buffer = ""
+                    # Flush the very first chunk aggressively (on a clause break
+                    # or ~3 words) so the caller hears audio sooner. Subsequent
+                    # chunks use larger batches for better prosody/throughput.
+                    first_chunk = True
                     async for token in token_stream:
                         print(token, end="", flush=True)
                         text_buffer += token
-                        
-                        should_send = (
-                            token.strip().endswith(('.', '!', '?', '\n')) or
-                            len(text_buffer.split()) >= 10
-                        )
+
+                        if first_chunk:
+                            should_send = (
+                                token.strip().endswith(('.', '!', '?', ',', ';', ':', '\n')) or
+                                len(text_buffer.split()) >= 3
+                            )
+                        else:
+                            should_send = (
+                                token.strip().endswith(('.', '!', '?', '\n')) or
+                                len(text_buffer.split()) >= 10
+                            )
                         
                         if should_send and text_buffer.strip():
                             await self.send_text_multi(context_id, text_buffer.strip(), flush=False)
                             text_buffer = ""
+                            first_chunk = False
                     
                     if text_buffer.strip():
                         await self.send_text_multi(context_id, text_buffer.strip(), flush=False)

@@ -2,7 +2,11 @@ import asyncio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+from app.core.logging_config import setup_logging
 from app.core.settings import Settings
+
+# Configure logging before anything else so all startup logs are captured.
+setup_logging()
 from app.models.stt import DeepgramConfig
 from app.models.tts import ElevenLabsConfig
 from app.routes import call_router

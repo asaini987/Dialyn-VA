@@ -10,6 +10,8 @@ Uses STREAMS throughout for consistency with LLM and ElevenLabs.
 
 import asyncio
 import base64
+import logging
+import time
 from fastapi import WebSocket
 from typing import Optional
 
@@ -20,6 +22,8 @@ from app.services.eleven_labs_streamer import ElevenLabsStreamer
 from app.services.llm import LLMManager
 from app.models.stt import DeepgramConfig
 from app.models.tts import ElevenLabsConfig
+
+logger = logging.getLogger(__name__)
 
 
 class CallOrchestrator:
@@ -92,6 +96,13 @@ class CallOrchestrator:
         call_task = asyncio.create_task(
             self.deepgram_streamer.stream_audio(self.twilio_receiver.audio_stream())
         )
+
+        # Pre-warm the ElevenLabs WebSocket so the handshake isn't on the
+        # critical path for the caller's first response.
+        try:
+            await self.eleven_labs_streamer.connect()
+        except Exception as e:
+            logger.warning(f"ElevenLabs pre-warm failed (will retry on first response): {e}")
         
         # Wait for call to end
         try:
@@ -141,6 +152,24 @@ class CallOrchestrator:
             print(f"[Memory] Recall failed for {phone}: {e}")
             self._memory_context = ""
     
+    def _log_turn_metrics(
+        self,
+        stream_sid: str,
+        turn_start: float,
+        first_token_at: Optional[float],
+        first_audio_at: Optional[float],
+        reply_text: str,
+    ):
+        """Emit a structured per-turn latency line for offline analysis."""
+        now = time.perf_counter()
+        ttft_ms = (first_token_at - turn_start) * 1000 if first_token_at else -1
+        ttfb_ms = (first_audio_at - turn_start) * 1000 if first_audio_at else -1
+        total_ms = (now - turn_start) * 1000
+        logger.info(
+            "turn_metrics stream_sid=%s ttft_ms=%.0f ttfb_ms=%.0f total_ms=%.0f reply_chars=%d",
+            stream_sid, ttft_ms, ttfb_ms, total_ms, len(reply_text or ""),
+        )
+
     async def handle_interim(self, interim_transcript: str):
         """
         Called by Deepgram on partial (interim) transcripts.
@@ -240,8 +269,16 @@ class CallOrchestrator:
                 # Accumulate assistant reply so we can append it to history after streaming
                 accumulated_tokens: list[str] = []
 
+                # Per-turn latency telemetry.
+                turn_start = time.perf_counter()
+                first_token_at: Optional[float] = None
+                first_audio_at: Optional[float] = None
+
                 async def llm_tokens_with_accumulator():
+                    nonlocal first_token_at
                     async for token in self.llm_manager.stream_llm_response_messages(messages):
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
                         accumulated_tokens.append(token)
                         yield token
 
@@ -255,6 +292,8 @@ class CallOrchestrator:
                     # Drop stale audio if this turn was interrupted.
                     if my_epoch != self._response_epoch:
                         break
+                    if first_audio_at is None:
+                        first_audio_at = time.perf_counter()
                     audio_bytes = base64.b64decode(audio_chunk_b64)
                     await self.twilio_sender.send_audio(audio_bytes)
 
@@ -264,7 +303,9 @@ class CallOrchestrator:
                 if assistant_content:
                     self._conversation.append({"role": "assistant", "content": assistant_content})
 
-                print(f"[{stream_sid}] AI: Response sent to user")
+                self._log_turn_metrics(
+                    stream_sid, turn_start, first_token_at, first_audio_at, assistant_content
+                )
 
             except asyncio.CancelledError:
                 print(f"[{stream_sid}] Response cancelled (user interrupted)")
