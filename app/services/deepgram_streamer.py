@@ -8,7 +8,8 @@ class DeepgramStreamer:
     def __init__(
         self, 
         deepgram_config: DeepgramConfig,
-        on_transcript: Callable[[str], Awaitable[None]]
+        on_transcript: Callable[[str], Awaitable[None]],
+        on_interim: Callable[[str], Awaitable[None]] | None = None,
     ):
         self._api_key = deepgram_config.api_key
         self._ws_url = deepgram_config.ws_url
@@ -20,8 +21,12 @@ class DeepgramStreamer:
 
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         
-        # Callback for transcripts
+        # Callback fired when the user finishes an utterance (final transcript)
         self.on_transcript = on_transcript
+        # Callback fired on interim (partial) transcripts, used for barge-in
+        # detection so the orchestrator can react to speech onset immediately
+        # instead of waiting for endpointing/utterance-end.
+        self.on_interim = on_interim
 
     async def stream_audio(self, audio_stream: AsyncGenerator[bytes, None]) -> None:
         try:
@@ -101,6 +106,8 @@ class DeepgramStreamer:
         if not is_final:
             if transcript_text:
                 print(f"[Interim]: {transcript_text}")
+                if self.on_interim:
+                    asyncio.create_task(self.on_interim(transcript_text))
             return
 
         if transcript_text:

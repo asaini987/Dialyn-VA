@@ -34,14 +34,18 @@ class Settings(BaseSettings):
     @property
     def deepgram_stt_ws_url(self) -> str:
         params = {
+            "model": "nova-2-phonecall",
             "encoding": "mulaw",
             "sample_rate": "8000",
             "channels": "1",
             "punctuate": "true",
-            "diarize": "true",
+            # interim_results power barge-in (speech-onset) detection
             "interim_results": "true",
-            "endpointing": "1500",
-            "utterance_end_ms": "1500"
+            # How long Deepgram waits for silence before finalizing speech.
+            # Lower = snappier turn-taking (was 1500ms, a major latency source).
+            "endpointing": "300",
+            # utterance_end_ms must be >= 1000 per Deepgram.
+            "utterance_end_ms": "1000"
         }
 
         return f"{self.deepgram_stt_base_ws_url}?{urlencode(params)}"

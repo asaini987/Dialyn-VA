@@ -46,8 +46,12 @@ class CallOrchestrator:
         self.twilio_receiver = TwilioAudioReceiver(websocket)
         self.twilio_sender = TwilioAudioSender(websocket)
 
-        # Create Deepgram streamer
-        self.deepgram_streamer = DeepgramStreamer(deepgram_config, self.handle_transcript)
+        # Create Deepgram streamer (interim callback enables barge-in)
+        self.deepgram_streamer = DeepgramStreamer(
+            deepgram_config,
+            self.handle_transcript,
+            on_interim=self.handle_interim,
+        )
 
         # Create ElevenLabs streamer
         self.eleven_labs_streamer = ElevenLabsStreamer(eleven_labs_config)
@@ -62,6 +66,18 @@ class CallOrchestrator:
         self._current_response_task: Optional[asyncio.Task] = None
         # In-memory conversation history for this call (user/assistant turns only)
         self._conversation: list[dict] = []
+
+        # --- Barge-in / interruption state ---
+        # True while the AI is actively streaming audio to the caller.
+        self._ai_speaking = False
+        # Monotonic id for the current response. Bumped on every interrupt so
+        # any in-flight audio chunks from a cancelled turn are dropped.
+        self._response_epoch = 0
+        # Serializes interrupt handling so overlapping interims don't race.
+        self._interrupt_lock = asyncio.Lock()
+        # Minimum words in an interim transcript before we treat it as a real
+        # barge-in (debounce against coughs / "uh" / "yeah" backchannels).
+        self._interrupt_min_words = 3
 
         with open("app/utils/prompt.txt", "r") as f:
             self._system_prompt = f.read()
@@ -125,6 +141,60 @@ class CallOrchestrator:
             print(f"[Memory] Recall failed for {phone}: {e}")
             self._memory_context = ""
     
+    async def handle_interim(self, interim_transcript: str):
+        """
+        Called by Deepgram on partial (interim) transcripts.
+
+        This is the barge-in trigger: if the AI is currently speaking and the
+        caller has said enough words to look like a genuine interruption (not a
+        cough or backchannel), we immediately stop the AI's response.
+        """
+        if not self._ai_speaking:
+            return
+
+        # Debounce: require a minimum number of words before barging in.
+        if len(interim_transcript.split()) < self._interrupt_min_words:
+            return
+
+        await self._interrupt_current_response(reason="caller speech")
+
+    async def _interrupt_current_response(self, reason: str = "interrupt"):
+        """
+        Stop the AI's in-progress response immediately:
+        1. Bump the response epoch so any in-flight audio chunks are dropped.
+        2. Clear Twilio's playback buffer so queued audio stops at once.
+        3. Cancel the response task (closes the ElevenLabs context via its
+           generator's finally block).
+        """
+        async with self._interrupt_lock:
+            if not self._ai_speaking:
+                return
+
+            stream_sid = self.twilio_receiver.stream_sid or "unknown"
+            print(f"[{stream_sid}] Barge-in detected ({reason}) — interrupting AI")
+
+            # Mark not-speaking first so the streaming loop's epoch check and any
+            # concurrent interims short-circuit immediately.
+            self._ai_speaking = False
+            self._response_epoch += 1
+
+            # Stop playback on Twilio's side right away.
+            try:
+                await self.twilio_sender.clear_audio()
+            except Exception as e:
+                print(f"[{stream_sid}] Error clearing audio on interrupt: {e}")
+
+            # Cancel the in-flight response (triggers ElevenLabs context cleanup).
+            task = self._current_response_task
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    print(f"[{stream_sid}] Error awaiting cancelled response: {e}")
+
     async def handle_transcript(self, transcript: str):
         """
         Called by Deepgram when user finishes speaking.
@@ -134,26 +204,12 @@ class CallOrchestrator:
             return
         
         stream_sid = self.twilio_receiver.stream_sid or "unknown"
-        
-        # # Check if AI is currently responding (user interrupted)
-        # if self._response_lock.locked():
-        #     print(f"[{stream_sid}] User interrupted! New input: {transcript}")
-            
-        #     # Cancel the ongoing response task
-        #     if self._current_response_task and not self._current_response_task.done():
-        #         print(f"[{stream_sid}] Cancelling current response task...")
-        #         self._current_response_task.cancel()
-        #         try:
-        #             await self._current_response_task
-        #         except asyncio.CancelledError:
-        #             print(f"[{stream_sid}] Current response cancelled successfully")
-            
-        #     # Clear Twilio's audio queue (stops playback immediately)
-        #     try:
-        #         await self.twilio_sender.clear_audio()
-        #         print(f"[{stream_sid}] Cleared Twilio audio queue")
-        #     except Exception as e:
-        #         print(f"[{stream_sid}] Error clearing audio: {e}")
+
+        # Safety net: if a final transcript arrives while the AI is still
+        # speaking (e.g. the interim debounce never tripped), interrupt now so
+        # the new turn doesn't block waiting on the old response's lock.
+        if self._ai_speaking:
+            await self._interrupt_current_response(reason="final transcript")
         
         # Start new response (or first response if not interrupted)
         async with self._response_lock:
@@ -189,12 +245,21 @@ class CallOrchestrator:
                         accumulated_tokens.append(token)
                         yield token
 
+                # Mark the AI as speaking and tag this turn with an epoch so a
+                # barge-in can invalidate any chunks still in flight.
+                self._ai_speaking = True
+                my_epoch = self._response_epoch
+
                 # Stream: LLM tokens → ElevenLabs → Twilio
                 async for audio_chunk_b64 in self.eleven_labs_streamer.stream_from_llm_tokens(llm_tokens_with_accumulator()):
+                    # Drop stale audio if this turn was interrupted.
+                    if my_epoch != self._response_epoch:
+                        break
                     audio_bytes = base64.b64decode(audio_chunk_b64)
                     await self.twilio_sender.send_audio(audio_bytes)
 
-                # Append assistant reply to conversation history
+                # Append assistant reply to conversation history. If interrupted,
+                # we still keep what was generated so the LLM knows what it said.
                 assistant_content = "".join(accumulated_tokens).strip()
                 if assistant_content:
                     self._conversation.append({"role": "assistant", "content": assistant_content})
@@ -203,10 +268,16 @@ class CallOrchestrator:
 
             except asyncio.CancelledError:
                 print(f"[{stream_sid}] Response cancelled (user interrupted)")
+                # Preserve whatever the assistant managed to say before the
+                # interruption so conversation history stays coherent.
+                partial = "".join(accumulated_tokens).strip()
+                if partial:
+                    self._conversation.append({"role": "assistant", "content": partial})
                 raise  # Re-raise so cleanup happens properly
             except Exception as e:
                 print(f"[{stream_sid}] Error generating response: {e}")
             finally:
+                self._ai_speaking = False
                 self._current_response_task = None
     
     async def _cleanup(self, call_task: asyncio.Task[None]):
