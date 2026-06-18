@@ -83,6 +83,13 @@ class CallOrchestrator:
         # barge-in (debounce against coughs / "uh" / "yeah" backchannels).
         self._interrupt_min_words = 3
 
+        # Sliding window: how many of the most recent conversation messages to
+        # send to the LLM each turn. The full history is still kept in
+        # self._conversation for post-call memory; this only bounds the live
+        # prompt so latency/cost don't grow with call length. (Calls are short,
+        # so 20 messages ~= 10 turns is generous.)
+        self._max_history_messages = 20
+
         with open("app/utils/prompt.txt", "r") as f:
             self._system_prompt = f.read()
 
@@ -152,6 +159,25 @@ class CallOrchestrator:
             print(f"[Memory] Recall failed for {phone}: {e}")
             self._memory_context = ""
     
+    def _build_llm_messages(self) -> list[dict]:
+        """
+        Build the message list for the LLM: system prompt (+ memory context if
+        any) followed by the most recent conversation messages.
+
+        Only the tail of the conversation is sent so the prompt stays bounded as
+        the call gets longer; the full history is preserved in self._conversation
+        for end-of-call memory storage.
+        """
+        full_system_prompt = self._system_prompt
+        if self._memory_context:
+            full_system_prompt = f"{self._system_prompt}\n\n{self._memory_context}"
+
+        recent = self._conversation[-self._max_history_messages:]
+        return [
+            {"role": "system", "content": full_system_prompt},
+            *[{"role": m["role"], "content": m["content"]} for m in recent],
+        ]
+
     def _log_turn_metrics(
         self,
         stream_sid: str,
@@ -255,16 +281,8 @@ class CallOrchestrator:
                 # Store current task so it can be cancelled if interrupted
                 self._current_response_task = asyncio.current_task()
 
-                # Build full message list for LLM
-                # System prompt + memory context (if any) + conversation history
-                full_system_prompt = self._system_prompt
-                if self._memory_context:
-                    full_system_prompt = f"{self._system_prompt}\n\n{self._memory_context}"
-
-                messages = [
-                    {"role": "system", "content": full_system_prompt},
-                    *[{"role": m["role"], "content": m["content"]} for m in self._conversation],
-                ]
+                # System prompt + memory context (if any) + recent history
+                messages = self._build_llm_messages()
 
                 # Accumulate assistant reply so we can append it to history after streaming
                 accumulated_tokens: list[str] = []
