@@ -2,11 +2,16 @@ import asyncio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+from app.core.logging_config import setup_logging
 from app.core.settings import Settings
+
+# Configure logging before anything else so all startup logs are captured.
+setup_logging()
 from app.models.stt import DeepgramConfig
 from app.models.tts import ElevenLabsConfig
 from app.routes import call_router
 from app.services.twilio_caller import TwilioCaller
+from app.services.memory import MemoryService
 
 # Load environment variables
 app_settings = Settings()
@@ -59,13 +64,26 @@ eleven_labs_config = ElevenLabsConfig(
     output_format=app_settings.eleven_labs_output_format,
 )
 
+# Create Memory Service (persistent cross-call caller memory)
+memory_service = None
+if app_settings.memory_enabled:
+    memory_service = MemoryService(
+        openai_api_key=app_settings.openai_api_key,
+        chroma_persist_dir=app_settings.chroma_persist_dir,
+        embedding_model=app_settings.embedding_model,
+    )
+    print(f"✅ Memory service enabled (ChromaDB: {app_settings.chroma_persist_dir})")
+else:
+    print("⚠️  Memory service disabled")
+
 # Include call router with all dependencies
 app.include_router(
     call_router.create_call_router(
         twilio_service=twilio_service,
         deepgram_config=deepgram_config,
         elevenlabs_config=eleven_labs_config,
-        llm_api_key=app_settings.openai_api_key
+        llm_api_key=app_settings.openai_api_key,
+        memory_service=memory_service,
     ),
     prefix="/api/calling"
 )
@@ -78,7 +96,8 @@ async def get_status():
         "active_calls": app.state.active_calls,
         "max_calls": app.state.max_concurrent_calls,
         "available_slots": app.state.max_concurrent_calls - app.state.active_calls,
-        "at_capacity": app.state.active_calls >= app.state.max_concurrent_calls
+        "at_capacity": app.state.active_calls >= app.state.max_concurrent_calls,
+        "memory_enabled": app_settings.memory_enabled,
     }
 
 # Run the server with this command from root folder

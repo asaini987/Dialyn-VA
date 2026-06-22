@@ -12,7 +12,21 @@ def db_book_appointment(patient_name: str, doctor_name: str, date: str, time: st
     db_init()
     with open(DB_FILE, "r") as f:
         data = json.load(f)
-    
+
+    # Dedupe: an identical appointment can be submitted both by the live
+    # in-call tool and the post-call extraction fallback. Don't double-book.
+    def _norm(v):
+        return (v or "").strip().lower()
+
+    for a in data:
+        if (
+            _norm(a.get("patient_name")) == _norm(patient_name)
+            and _norm(a.get("doctor_name")) == _norm(doctor_name)
+            and _norm(a.get("date")) == _norm(date)
+            and _norm(a.get("time")) == _norm(time)
+        ):
+            return f"Already booked: {doctor_name} on {date} at {time} for {patient_name}."
+
     data.append({
         "patient_name": patient_name,
         "doctor_name": doctor_name,

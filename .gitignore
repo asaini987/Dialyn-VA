@@ -3,3 +3,5 @@
 __pycache__/
 .env
 .*
+chroma_data/
+caller_profiles.json

@@ -4,9 +4,11 @@ Call Router
 Handles both outbound call initiation and incoming Twilio media streams.
 """
 
+from typing import Optional
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Request, Response
 
 from app.services.call_orchestrator import CallOrchestrator
+from app.services.memory import MemoryService
 from app.models.stt import DeepgramConfig
 from app.models.tts import ElevenLabsConfig
 from app.models.calling import CallRequest
@@ -16,7 +18,8 @@ def create_call_router(
     twilio_service,
     deepgram_config: DeepgramConfig,
     elevenlabs_config: ElevenLabsConfig,
-    llm_api_key: str
+    llm_api_key: str,
+    memory_service: Optional[MemoryService] = None,
 ):
     router = APIRouter()
 
@@ -35,11 +38,20 @@ def create_call_router(
         """
         Webhook that Twilio will hit when a call comes in.
         Returns TwiML telling Twilio to connect the call to our WebSocket.
+        
+        We pass the caller's phone number ({{From}}) as a custom parameter
+        so the WebSocket handler can identify the caller for memory lookup.
         """
+        # Read form data from Twilio's POST request to get the caller's number
+        form_data = await request.form()
+        caller_phone = form_data.get("From", "")
+
         twiml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
             <Response>
                 <Connect>
-                    <Stream url="{twilio_service._call_audio_stt_ws_url}" />
+                    <Stream url="{twilio_service._call_audio_stt_ws_url}">
+                        <Parameter name="callerPhone" value="{caller_phone}" />
+                    </Stream>
                 </Connect>
             </Response>
         """
@@ -77,7 +89,7 @@ def create_call_router(
             print(f"CALL STARTED: {websocket.app.state.active_calls}/{websocket.app.state.max_concurrent_calls} active")
             
             try:
-                await _handle_call(websocket, deepgram_config, elevenlabs_config, llm_api_key)
+                await _handle_call(websocket, deepgram_config, elevenlabs_config, llm_api_key, memory_service)
             finally:
                 websocket.app.state.active_calls -= 1
                 print(f"CALL ENDED: {websocket.app.state.active_calls}/{websocket.app.state.max_concurrent_calls} active")
@@ -89,13 +101,14 @@ async def _handle_call(
     websocket: WebSocket,
     deepgram_config: DeepgramConfig,
     elevenlabs_config: ElevenLabsConfig,
-    llm_api_key: str
+    llm_api_key: str,
+    memory_service: Optional[MemoryService] = None,
 ):
     """
     Handle the actual call logic using CallOrchestrator.
     
     Creates orchestrator and runs it. The orchestrator's TwilioAudioReceiver
-    will handle extracting the stream_sid from Twilio's 'start' event.
+    will handle extracting the stream_sid and caller phone from Twilio's 'start' event.
     """
     orchestrator: CallOrchestrator | None = None
     
@@ -105,11 +118,12 @@ async def _handle_call(
             websocket=websocket,
             deepgram_config=deepgram_config,
             eleven_labs_config=elevenlabs_config,
-            llm_api_key=llm_api_key
+            llm_api_key=llm_api_key,
+            memory_service=memory_service,
         )
         
         # Run the orchestrator (handles entire call lifecycle)
-        # Receiver will extract stream_sid from 'start' event
+        # Receiver will extract stream_sid + caller phone from 'start' event
         await orchestrator.run()
     
     except WebSocketDisconnect:
